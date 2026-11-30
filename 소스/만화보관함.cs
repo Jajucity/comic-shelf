@@ -29,6 +29,7 @@ namespace ComicShelf
             try { SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (!DataPlace.CheckAtStart()) return;   // 고른 자료 폴더(외장 하드 등)가 없으면 물어봄
             Application.ThreadException += delegate(object s, System.Threading.ThreadExceptionEventArgs e)
             {
                 MessageBox.Show("문제가 생겼어요.\n\n" + e.Exception.Message, "만화 보관함", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -144,7 +145,9 @@ namespace ComicShelf
             string e = Path.GetExtension(path).ToLowerInvariant();
             if (ImageExts.Contains(e)) return Kind.Image;
             if (GifExts.Contains(e)) return Kind.Gif;
-            if (VideoExts.Contains(e) || e == YtLink.Ext) return Kind.Video;   // .youtube = 유튜브 링크 장면
+            if (VideoExts.Contains(e) || e == YtLink.Ext || e == WebLink.Ext) return Kind.Video;   // .youtube·.weblink = 링크 장면
+            if (e == FolderScene.Ext) return Kind.Image;   // 폴더 장면 (폴더 그림)
+            if (e == Links.Ext) { string t = Links.Target(path); return t == null || Links.IsLink(t) ? Kind.None : KindOf(t); }   // 연결한 파일
             if (MusicExts.Contains(e)) return Kind.Music;
             return Kind.None;
         }
@@ -172,6 +175,9 @@ namespace ComicShelf
         public static Size VideoSize(string path)
         {
             if (IsYouTube(path)) { var l = YtLink.Load(path); return new Size(l.W, l.H); }
+            if (WebLink.Is(path)) { var w = WebLink.Load(path); return new Size(w.W, w.H); }
+            path = Links.Real(path);
+            if (!File.Exists(path)) return new Size(16, 9);
             try
             {
                 dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
@@ -196,6 +202,8 @@ namespace ComicShelf
         // 파일을 잠그지 않도록 메모리로 읽어서 엶
         public static Bitmap Load(string path)
         {
+            if (FolderScene.Is(path)) return FolderScene.Load(path).Render();
+            path = Links.Real(path);   // 연결한 파일이면 원래 파일
             byte[] bytes = File.ReadAllBytes(path);
             using (var ms = new MemoryStream(bytes))
             using (var img = Image.FromStream(ms))
@@ -208,6 +216,8 @@ namespace ComicShelf
 
         public static Size ReadSize(string path)
         {
+            if (FolderScene.Is(path)) return FolderScene.Load(path).NaturalSize;
+            path = Links.Real(path);
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             using (var img = Image.FromStream(fs, false, false))
             {
@@ -270,7 +280,7 @@ namespace ComicShelf
 
     static class Store
     {
-        public static readonly string Root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "자료");
+        public static string Root = DataPlace.Resolve();   // 처음엔 프로그램 옆 '자료', 설정에서 다른 곳(원드라이브 밖·외장 하드)으로 옮길 수 있음
         static string ComicsDir { get { return Path.Combine(Root, "만화"); } }
         static readonly Encoding Utf8 = new UTF8Encoding(false);
 
@@ -487,6 +497,22 @@ namespace ComicShelf
                 else if (kv.Key > n) moved[kv.Key - 1] = kv.Value;
             }
             SaveViews(c, moved);
+        }
+
+        // 장면 파일을 다른 파일로 바꿈 (같은 번호 그대로 → 순서·고친 그림 유지). 예전 파일은 휴지통으로. 새 경로를 돌려줌
+        public static string ReplaceItemFile(string oldPath, string src)
+        {
+            string ext = Path.GetExtension(src).ToLowerInvariant();
+            if (ext == ".jpeg") ext = ".jpg";
+            string dest = Path.ChangeExtension(oldPath, ext);
+            string tmp = dest + ".새것";
+            File.Copy(src, tmp, true);
+            Recycle(oldPath);
+            if (File.Exists(dest)) Recycle(dest);
+            File.Move(tmp, dest);
+            string dir = Path.GetDirectoryName(oldPath), on = Path.GetFileName(oldPath), nn = Path.GetFileName(dest);
+            if (on != nn) EpLayout.Rename(dir, on, nn);
+            return dest;
         }
 
         public static void DeleteItem(string path)

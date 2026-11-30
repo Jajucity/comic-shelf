@@ -213,6 +213,28 @@ document.addEventListener('fullscreenchange',upd);
 c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st===1?'pauseVideo':'playVideo');});
 </script></body></html>";
 
+
+        // 사진·영상 주소를 장면 안에서 보는 쪽지 (media.html?k=v|i&u=주소)
+        const string MediaHtml = @"<!doctype html><html><head><meta charset='utf-8'>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}video,img{width:100%;height:100%;object-fit:contain;display:block}
+p{color:#fff;font:15px 'Malgun Gothic',sans-serif;text-align:center;padding:30px 20px;margin:0}
+#c{position:fixed;left:0;top:0;right:0;bottom:0;display:none;cursor:none;background:transparent;z-index:9}</style></head>
+<body><div id='c'></div>
+<script>
+var q=new URLSearchParams(location.search),k=q.get('k'),u=q.get('u'),c=document.getElementById('c'),want=0,st=-1,el;
+function post(s){st=s;if(window.chrome&&chrome.webview)chrome.webview.postMessage('st:'+s);upd();}
+function upd(){c.style.display=(want&&st===1&&!document.fullscreenElement)?'block':'none';}
+function idle(on){want=on;upd();}
+function bad(t){document.body.innerHTML='<p>'+t+'</p>';}
+if(k==='v'){el=document.createElement('video');el.controls=true;el.autoplay=true;el.src=u;
+el.addEventListener('playing',function(){post(1);});el.addEventListener('pause',function(){post(2);});el.addEventListener('ended',function(){post(0);});
+el.addEventListener('error',function(){bad('영상을 장면 안에서 틀 수 없어요.<br>(주소가 바뀌었거나, 장면 안에서 못 트는 형식이에요. 오른쪽 클릭 → 다운로드 / 보관함으로 가져오기로 받아 보세요)');});}
+else{el=document.createElement('img');el.src=u;el.addEventListener('error',function(){bad('사진을 불러오지 못했어요.');});}
+document.body.insertBefore(el,c);
+c.addEventListener('mousedown',function(){want=0;upd();if(el.pause)el.pause();});
+document.addEventListener('fullscreenchange',upd);
+</script></body></html>";
+
         public const string Host = "comicshelf.example";
 
         public static string WebDir
@@ -221,8 +243,11 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
             {
                 string d = Path.Combine(BaseDir, "web");
                 Directory.CreateDirectory(d);
-                string f = Path.Combine(d, "yt.html");
-                if (!File.Exists(f) || File.ReadAllText(f, Encoding.UTF8) != Html) File.WriteAllText(f, Html, new UTF8Encoding(false));
+                foreach (var kv in new[] { new KeyValuePair<string, string>("yt.html", Html), new KeyValuePair<string, string>("media.html", MediaHtml) })
+                {
+                    string f = Path.Combine(d, kv.Key);
+                    if (!File.Exists(f) || File.ReadAllText(f, Encoding.UTF8) != kv.Value) File.WriteAllText(f, kv.Value, new UTF8Encoding(false));
+                }
                 return d;
             }
         }
@@ -240,10 +265,12 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
         }
     }
 
-    // ───────────────────────── 유튜브 재생 칸 ─────────────────────────
+    // ───────────────────────── 유튜브·링크 재생 칸 ─────────────────────────
     class YtPlayer : Panel
     {
         readonly YtLink link;
+        readonly WebLink wl;        // 유튜브가 아닌 사이트 링크면
+        public bool ForwardWheel { get { return wl == null || wl.ForwardWheel; } }
         WebView2 web;
         public event Action<bool> FullChanged;   // 유튜브 재생기의 전체 화면 단추
         public event Action<string> Failed;
@@ -259,6 +286,14 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
         public YtPlayer(YtLink link)
         {
             this.link = link;
+            BackColor = Color.Black;
+            idleTimer.Tick += delegate { CheckIdle(); };
+            Init();
+        }
+
+        public YtPlayer(WebLink wl)
+        {
+            this.wl = wl;
             BackColor = Color.Black;
             idleTimer.Tick += delegate { CheckIdle(); };
             Init();
@@ -309,13 +344,16 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
                 core.Settings.IsZoomControlEnabled = false;
                 core.SetVirtualHostNameToFolderMapping(WebParts.Host, WebParts.WebDir, CoreWebView2HostResourceAccessKind.Allow);
                 // 유튜브로 가는 링크(제목·'유튜브에서 보기')는 인터넷 창으로
+                // 사이트 링크는 장면 안에서 그대로 다니고, 새 창(드라이브 폴더의 파일 등)은 프로그램 안의 보기 창으로. 다운로드는 '다운로드' 폴더로
                 core.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs a)
                 {
                     a.Handled = true;
-                    OpenOutside(a.Uri);
+                    if (wl != null) { if (a.Uri.StartsWith("http")) new WebWindow(a.Uri, wl.Title).Show(FindForm()); }
+                    else OpenOutside(a.Uri);
                 };
                 core.NavigationStarting += delegate(object s, CoreWebView2NavigationStartingEventArgs a)
                 {
+                    if (wl != null) { if (!a.Uri.StartsWith("http", StringComparison.OrdinalIgnoreCase) && !a.Uri.StartsWith("about:")) a.Cancel = true; return; }
                     if (!a.Uri.StartsWith("https://" + WebParts.Host + "/", StringComparison.OrdinalIgnoreCase)) { a.Cancel = true; OpenOutside(a.Uri); }
                 };
                 // 재생 쪽지가 알려 주는 재생 상태 (1 = 재생 중)
@@ -323,13 +361,14 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
                 {
                     string msg = null;
                     try { msg = a.TryGetWebMessageAsString(); } catch { }
-                    if (msg != null && msg.StartsWith("st:")) { playing = msg == "st:1"; CheckIdle(); }
+                    if (msg != null && msg.StartsWith("st:") && (a.Source ?? "").StartsWith("https://" + WebParts.Host + "/", StringComparison.OrdinalIgnoreCase)) { playing = msg == "st:1"; CheckIdle(); }
                 };
                 core.ContainsFullScreenElementChanged += delegate
                 {
                     if (FullChanged != null) FullChanged(web.CoreWebView2.ContainsFullScreenElement);
                 };
-                core.Navigate("https://" + WebParts.Host + "/yt.html?v=" + Uri.EscapeDataString(link.Id) + "&t=" + link.Start);
+                if (wl != null) core.Navigate(wl.PlayerUrl);
+                else core.Navigate("https://" + WebParts.Host + "/yt.html?v=" + Uri.EscapeDataString(link.Id) + "&t=" + link.Start);
                 MouseHook.Add(this);
                 idleTimer.Start();
             }
@@ -414,7 +453,7 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
                 var pt = new Point(m.x, m.y);
                 foreach (var p in players)
                 {
-                    if (p.IsDisposed || !p.Visible || !p.IsHandleCreated) continue;
+                    if (p.IsDisposed || !p.Visible || !p.IsHandleCreated || !p.ForwardWheel) continue;
                     var form = p.FindForm();
                     if (form == null || Form.ActiveForm != form) continue;
                     if (!p.RectangleToScreen(p.ClientRectangle).Contains(pt)) continue;
@@ -428,86 +467,6 @@ c.addEventListener('mousedown',function(e){want=0;upd();if(e.button===0)cmd(st==
                 }
             }
             return CallNextHookEx(hook, code, w, l);
-        }
-    }
-
-    // ───────────────────────── 유튜브 링크 넣기 창 ─────────────────────────
-    class YtAddDialog : Form
-    {
-        readonly TextBox urlBox;
-        readonly RadioButton playRadio, saveRadio;
-        readonly ComboBox quality;
-        public string Url { get { return urlBox.Text.Trim(); } }
-        public bool SaveVideo { get { return saveRadio != null && saveRadio.Checked; } }
-        public int MaxHeight { get { return quality == null ? 1080 : new[] { 480, 720, 1080 }[Math.Max(0, quality.SelectedIndex)]; } }
-
-        public YtAddDialog()
-        {
-            Text = "유튜브 링크로 넣기";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
-            StartPosition = FormStartPosition.CenterParent;
-            BackColor = Theme.Bar; ForeColor = Theme.Text; Font = Theme.F(10.5f);
-            int W = 620;
-
-            var l1 = new Label(); l1.Text = "유튜브 영상 주소 (주소 창이나 '공유'에서 복사해 붙여 넣기)"; l1.Location = new Point(20, 18); l1.AutoSize = true;
-            Controls.Add(l1);
-            urlBox = new TextBox(); urlBox.Location = new Point(20, 44); urlBox.Width = W - 40; urlBox.Font = Theme.F(11.5f);
-            urlBox.AccessibleName = "유튜브 주소";
-            Controls.Add(urlBox);
-            try
-            {
-                string clip = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : "";
-                int st;
-                if (clip.Length < 300 && YtLink.ParseId(clip, out st) != null) urlBox.Text = clip;
-            }
-            catch { }
-
-            int y = 92;
-            var l2 = new Label(); l2.Text = "어떻게 넣을까요?"; l2.Location = new Point(20, y); l2.AutoSize = true; l2.Font = Theme.F(11f, FontStyle.Bold);
-            Controls.Add(l2);
-            y += 30;
-            playRadio = Radio("유튜브로 보기", y);
-            Controls.Add(playRadio);
-            Controls.Add(Note("장면 안에서 유튜브 재생기로 봐요. 인터넷이 있어야 하고, 광고는 유튜브 그대로 나와요. 파일이 거의 안 커요.", y + 26));
-            y += 76;
-            playRadio.Checked = true;
-            y += 8;
-            var ok = Theme.MakeButton("넣기", true);
-            var cancel = Theme.MakeButton("취소", false);
-            cancel.DialogResult = DialogResult.Cancel;
-            Controls.Add(ok); Controls.Add(cancel);
-            CancelButton = cancel;
-            ClientSize = new Size(W, y + 60);
-            cancel.Location = new Point(W - 20 - cancel.PreferredSize.Width, y + 8);
-            ok.Location = new Point(cancel.Left - 10 - ok.PreferredSize.Width, y + 8);
-            AcceptButton = ok;
-            ok.Click += delegate
-            {
-                int st;
-                if (YtLink.ParseId(Url, out st) == null)
-                {
-                    MessageBox.Show(this, "유튜브 영상 주소가 아니에요.\n\n예: https://www.youtube.com/watch?v=...  또는  https://youtu.be/...", Text);
-                    urlBox.Focus();
-                    return;
-                }
-                Edits.Set("유튜브방식", SaveVideo ? "받기" : "보기");
-                if (quality != null) Edits.Set("유튜브화질", quality.SelectedIndex.ToString());
-                DialogResult = DialogResult.OK;
-            };
-        }
-
-        RadioButton Radio(string text, int y)
-        {
-            var r = new RadioButton(); r.Text = text; r.Location = new Point(24, y); r.AutoSize = true; r.Font = Theme.F(11f, FontStyle.Bold);
-            r.ForeColor = Theme.Text;
-            return r;
-        }
-
-        Label Note(string text, int y)
-        {
-            var l = new Label(); l.Text = text; l.Location = new Point(44, y); l.Size = new Size(560, 44); l.ForeColor = Theme.SubText;
-            return l;
         }
     }
 }

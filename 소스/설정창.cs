@@ -1,4 +1,4 @@
-﻿// 만화 보관함 — 설정 창 (일반 · AI 번역 · 자동 번역·글자 읽기)
+﻿// 만화 보관함 — 설정 창 (일반 · AI 번역 · 자동 번역·글자 읽기 · 넣기·저장)
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -20,7 +20,7 @@ namespace ComicShelf
             MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             BackColor = Theme.Bar; ForeColor = Theme.Text; Font = Theme.F(10.5f);
-            ClientSize = new Size(620, 640);
+            ClientSize = new Size(620, 700);
 
             var ver = new Label();
             ver.Text = "만화 보관함  " + Updater.AppVersion + " 판";
@@ -29,7 +29,7 @@ namespace ComicShelf
             ver.Location = new Point(20, 14);
             Controls.Add(ver);
 
-            string[] names = { "일반", "AI 번역", "자동 번역·글자 읽기" };
+            string[] names = { "일반", "AI 번역", "자동 번역·글자 읽기", "넣기·저장" };
             int tx = 20;
             for (int i = 0; i < names.Length; i++)
             {
@@ -50,6 +50,7 @@ namespace ComicShelf
             BuildGeneral(pages[0]);
             BuildAi(pages[1]);
             BuildMachine(pages[2]);
+            BuildStorage(pages[3]);
 
             var close = Theme.MakeButton("닫기", true);
             close.DialogResult = DialogResult.Cancel;
@@ -259,6 +260,112 @@ namespace ComicShelf
         }
 
         // ── 자동 번역 (구글 / DeepL) · 만화 글씨 읽기 ──
+        static ComboBox Pick(Panel p, string label, int y, int width, string[] items, int selected, Action<int> changed)
+        {
+            var l = new Label(); l.Text = label; l.AutoSize = true; l.Location = new Point(22, y + 4); l.ForeColor = Theme.SubText;
+            p.Controls.Add(l);
+            var c = new ComboBox();
+            c.DropDownStyle = ComboBoxStyle.DropDownList;
+            c.Location = new Point(150, y);
+            c.Width = width;
+            c.Items.AddRange(items);
+            c.SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, selected));
+            c.AccessibleName = label;
+            c.SelectedIndexChanged += delegate { changed(c.SelectedIndex); };
+            p.Controls.Add(c);
+            return c;
+        }
+
+        // ── 넣기·저장: 넣을 때 어떻게 할지 · 영상 줄이기 · 자료 저장 위치(원드라이브 안/밖·외장 하드) ──
+        void BuildStorage(Panel p)
+        {
+            p.Controls.Add(Head("넣을 때 ('묻기'로 두면 넣을 때마다 한 창에서 골라요)", 6));
+            Pick(p, "파일", 36, 420, new[] { "보관함에 복사하기", "연결만 하기 (복사 안 함 · 외장 하드 등)", "넣을 때마다 묻기" },
+                Edits.GetInt("넣는방법", 2), delegate(int i) { Edits.Set("넣는방법", i.ToString()); });
+            Pick(p, "영상", 70, 420, new[] { "줄이지 않기", "넣을 때마다 묻기", "늘 줄여서 넣기 (화질은 거의 그대로, 크기만 작게)" },
+                Edits.GetInt("영상줄이기", 0), delegate(int i) { Edits.Set("영상줄이기", i.ToString()); });
+            Pick(p, "줄이는 방식", 104, 420, new[] { "더 작게 (HEVC · 윈도우 'HEVC 비디오 확장' 필요)", "어디서나 재생 (H.264 · 덜 줄어요)" },
+                Edits.GetInt("영상줄이기방식", 0), delegate(int i) { Edits.Set("영상줄이기방식", i.ToString()); });
+            int y = 138;
+            var fState = new Label(); fState.AutoSize = true; fState.Location = new Point(22, y + 6);
+            p.Controls.Add(fState);
+            var fGet = Theme.MakeButton("영상 도구 받기", true);
+            p.Controls.Add(fGet);
+            var fDel = Theme.MakeButton("영상 도구 지우기 (휴지통으로)", false);
+            p.Controls.Add(fDel);
+            int by = y + 32;
+            Action fRefresh = delegate
+            {
+                bool ok = Ff.Installed;
+                fState.Text = !ok ? "영상 도구(FFmpeg): 아직 안 받음 — 처음 줄일 때 물어보고 받아요 (" + Ff.SizeText + ")"
+                            : Ff.Shared ? "영상 도구(FFmpeg): 유튜브 받기 도구에 든 것을 같이 써요 ✓"
+                            : "영상 도구(FFmpeg): 받아 둠 ✓";
+                fState.ForeColor = ok ? Theme.Accent : Theme.SubText;
+                fGet.Visible = !ok;
+                fDel.Visible = Ff.OwnInstalled;
+                fGet.Location = new Point(20, by);
+                fDel.Location = new Point(ok ? 20 : 200, by);
+            };
+            fRefresh();
+            fGet.Click += delegate { Ff.EnsureInstalled(this); fRefresh(); };
+            fDel.Click += delegate
+            {
+                if (MessageBox.Show(this, "영상 도구(FFmpeg)를 지울까요?\n휴지통으로 보내요. 이미 줄인 영상은 그대로 있어요.", "영상 도구",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                try { Ff.Remove(); }
+                catch (Exception ex) { MessageBox.Show(this, "지우지 못했어요.\n" + ex.Message, "영상 도구"); }
+                fRefresh();
+            };
+
+            y = by + 56;
+            p.Controls.Add(Head("만화 자료 저장 위치", y));
+            string root = Store.Root;
+            bool inOd = DataPlace.InOneDrive(root);
+            var rootLbl = Note(root, y + 28, 22); rootLbl.AutoEllipsis = true; p.Controls.Add(rootLbl); new ToolTip().SetToolTip(rootLbl, root);
+            var state = new Label();
+            state.AutoSize = true;
+            state.Location = new Point(22, y + 52);
+            state.Text = (inOd ? "원드라이브 안 — 원드라이브 용량을 써요" : "원드라이브 밖 — 원드라이브 용량을 안 써요") + "   ·   자료 " + Net.Size(DataPlace.SizeOf(root)) + "   ·   " + DataPlace.FreeText(root);
+            state.ForeColor = inOd ? Theme.Accent : Theme.SubText;
+            p.Controls.Add(state);
+            int bx = 20;
+            if (inOd)
+            {
+                var outBtn = Theme.MakeButton("원드라이브 밖으로", true);
+                outBtn.Location = new Point(bx, y + 80);
+                new ToolTip().SetToolTip(outBtn, DataPlace.OutsideOneDrive);
+                outBtn.Click += delegate { DataPlace.MoveTo(this, DataPlace.OutsideOneDrive); };
+                p.Controls.Add(outBtn);
+                bx += outBtn.PreferredSize.Width + 8;
+            }
+            var other = Theme.MakeButton("다른 곳으로… (외장 하드 등)", false);
+            other.Location = new Point(bx, y + 80);
+            other.Click += delegate
+            {
+                using (var fbd = new FolderBrowserDialog())
+                {
+                    fbd.Description = "만화 자료를 옮길 곳을 골라 주세요. (고른 곳 안에 '만화 보관함 자료' 폴더를 만들어요)";
+                    fbd.ShowNewFolderButton = true;
+                    if (fbd.ShowDialog(this) != DialogResult.OK) return;
+                    string target = fbd.SelectedPath;
+                    if (!System.IO.Path.GetFileName(target.TrimEnd('\\')).Equals("만화 보관함 자료", StringComparison.OrdinalIgnoreCase))
+                        target = System.IO.Path.Combine(target, "만화 보관함 자료");
+                    DataPlace.MoveTo(this, target);
+                }
+            };
+            p.Controls.Add(other);
+            bx += other.PreferredSize.Width + 8;
+            if (!DataPlace.IsDefault(root))
+            {
+                var back = Theme.MakeButton("처음 자리로", false);
+                back.Location = new Point(bx, y + 80);
+                new ToolTip().SetToolTip(back, "프로그램 옆 '자료' 폴더: " + DataPlace.Default);
+                back.Click += delegate { DataPlace.MoveTo(this, DataPlace.Default); };
+                p.Controls.Add(back);
+            }
+            p.Controls.Add(Note("외장 하드로 옮기면 그 하드를 꽂았을 때만 만화가 열려요. 만화는 컴퓨터에 두고 큰 영상만 외장 하드에 두려면 위 '파일'을 '연결만 하기'로 넣으세요.", y + 124, 48));
+        }
+
         void BuildMachine(Panel p)
         {
             p.Controls.Add(Head("자동 번역기 (AI 키가 없을 때 쓰는 무료 번역)", 6));

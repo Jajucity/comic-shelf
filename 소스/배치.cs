@@ -80,6 +80,17 @@ namespace ComicShelf
             File.WriteAllText(Path.Combine(dir, FileName), sb.ToString(), new UTF8Encoding(false));
         }
 
+        // 장면 파일 이름이 바뀌었을 때 (예: 0003.link → 0003.mp4) 순서·빈 공간·테두리를 그대로 옮김
+        public static void Rename(string dir, string oldName, string newName)
+        {
+            if (!File.Exists(Path.Combine(dir, FileName))) return;
+            var l = Load(dir);
+            for (int i = 0; i < l.Order.Count; i++) if (string.Equals(l.Order[i], oldName, StringComparison.OrdinalIgnoreCase)) l.Order[i] = newName;
+            int e; if (l.Extra.TryGetValue(oldName, out e)) { l.Extra.Remove(oldName); l.Extra[newName] = e; }
+            if (l.NoBorder.Remove(oldName)) l.NoBorder.Add(newName);
+            l.Save(dir, l.Order);
+        }
+
         // 저장된 순서대로 줄 세우기 (목록에 없는 새 그림은 뒤에 이름순)
         public static List<string> Apply(string dir, List<string> byName)
         {

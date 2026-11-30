@@ -7,6 +7,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 namespace ComicShelf
@@ -50,6 +51,7 @@ namespace ComicShelf
             view.EditRequested += EditItem;
             view.GoogleImageRequested += GoogleImage;
             view.ReplaceRequested += ReplaceWithTranslated;
+            view.ItemAction += OnItemAction;
             lay = EpLayout.Load(Store.EpisodeDir(comic, ep));
             view.EpisodeLayout = lay;
             view.OrderChanged += delegate(List<string> list)
@@ -142,8 +144,10 @@ namespace ComicShelf
             add.AccessibleName = "넣기";
             var addMenu = new ContextMenuStrip();
             addMenu.Font = Theme.F(11f);
-            addMenu.Items.Add("파일에서 넣기 (그림·영상·음악)", null, delegate { AddItem(); });
-            addMenu.Items.Add("유튜브 링크로 넣기…", null, delegate { AddYouTube(); });
+            addMenu.Items.Add("파일 넣기 (그림·영상·음악)…", null, delegate { AddItem(); });
+            addMenu.Items.Add("폴더 넣기 (누르면 그 폴더가 열리는 장면)…", null, delegate { AddFolder(); });
+            addMenu.Items.Add("링크 넣기 (유튜브·구글 드라이브·사이트 등)…", null, delegate { AddWebLinks(); });
+            addMenu.Items.Add(new ToolStripSeparator());
             addMenu.Items.Add("새 캔버스 만들기 (빈 그림)", null, delegate { NewCanvas(); });
             add.Click += delegate { addMenu.Show(add, new Point(0, add.Height)); };
             bar.RightArea.Controls.Add(zoomLabel);
@@ -401,61 +405,428 @@ namespace ComicShelf
             musicBtn.Visible = musicVol.Visible = Store.MusicPath(comic, ep) != null;
         }
 
+        // ── 파일 넣기 / 폴더 넣기: 복사할지 연결만 할지는 설정대로 (설정이 '묻기'면 한 창에서 고름) ──
         void AddItem()
         {
+            string[] files;
             using (var ofd = new OpenFileDialog())
             {
-                ofd.Title = ep + "화에 넣을 그림·영상·음악 고르기";
+                ofd.Title = ep + "화에 넣을 그림·영상·음악 고르기 (여러 개 골라도 돼요)";
                 ofd.Filter = Media.AddFilter;
+                ofd.Multiselect = true;
                 if (ofd.ShowDialog(FindForm()) != DialogResult.OK) return;
-                string f = ofd.FileName;
-                var k = Media.KindOf(f);
-                if (k == Kind.None)
-                {
-                    MessageBox.Show(FindForm(), "이 파일은 넣을 수 없어요.\n\n그림: jpg, png, bmp\n움직이는 그림: gif\n영상: mp4, mkv, avi, wmv, mov\n음악: mp3, wav, m4a, wma, flac", "넣기");
-                    return;
-                }
-                if (k == Kind.Music) { SetMusic(f); return; }
-                if (k == Kind.Image || k == Kind.Gif)
-                {
-                    try { Pics.ReadSize(f); }
-                    catch
-                    {
-                        MessageBox.Show(FindForm(), "이 그림은 열 수 없어요.", "넣기");
-                        return;
-                    }
-                }
-                try { Store.AddItem(comic, ep, f); }
-                catch (Exception ex) { MessageBox.Show(FindForm(), "넣지 못했어요.\n" + ex.Message, "넣기"); return; }
-                view.SetItems(Store.EpisodeItems(comic, ep));
-                view.ScrollToLast();
-                view.Focus();
+                files = ofd.FileNames;
             }
+            AddFiles(files, null);
         }
 
-        // ── 유튜브 링크로 넣기: 유튜브로 보기(링크 장면) / 받아서 영상으로 넣기 ──
-        void AddYouTube()
+        void AddFolder()
         {
-            string url; bool save; int maxH;
-            using (var d = new YtAddDialog())
+            string dir;
+            using (var fbd = new FolderBrowserDialog())
             {
-                if (d.ShowDialog(FindForm()) != DialogResult.OK) return;
-                url = d.Url; save = d.SaveVideo; maxH = d.MaxHeight;
+                fbd.Description = ep + "화에 넣을 폴더 고르기 — 폴더 모양 장면이 생기고, 누르면 그 폴더가 열려요.";
+                fbd.ShowNewFolderButton = false;
+                if (fbd.ShowDialog(FindForm()) != DialogResult.OK) return;
+                dir = fbd.SelectedPath;
             }
-            YtLink link;
-            var form = FindForm();
-            Cursor old = form.Cursor;
-            form.Cursor = Cursors.WaitCursor;
-            try { link = YtLink.Fetch(url); }
-            catch (Exception ex) { form.Cursor = old; MessageBox.Show(form, ex.Message, "유튜브 링크로 넣기"); return; }
-            form.Cursor = old;
-            string tmp = Path.Combine(Path.GetTempPath(), "만화보관함_" + Guid.NewGuid().ToString("N") + YtLink.Ext);
-            try { link.Save(tmp); Store.AddItem(comic, ep, tmp); }
-            catch (Exception ex) { MessageBox.Show(form, "넣지 못했어요.\n" + ex.Message, "유튜브 링크로 넣기"); return; }
+            string tmp = FolderScene.MakeTemp(dir);
+            try { Store.AddItem(comic, ep, tmp); }
+            catch (Exception ex) { MessageBox.Show(FindForm(), "넣지 못했어요.\n" + ex.Message, "폴더 넣기"); return; }
             finally { try { File.Delete(tmp); } catch { } }
             view.SetItems(Store.EpisodeItems(comic, ep));
             view.ScrollToLast();
             view.Focus();
+        }
+
+        [System.Runtime.InteropServices.DllImport("shlwapi.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int StrCmpLogicalW(string a, string b);
+        static int NaturalCompare(string a, string b) { return StrCmpLogicalW(Path.GetFileName(a), Path.GetFileName(b)); }
+
+        // link: null = 설정대로 (설정 '넣는방법' 0 복사 · 1 연결 · 2 묻기)
+        void AddFiles(string[] files, bool? link)
+        {
+            var form = FindForm();
+            var bad = new List<string>();
+            var notes = new List<string>();
+            int added = 0;
+            int videos = files.Count(f => Media.KindOf(f) == Kind.Video);
+            int howMode = Edits.GetInt("넣는방법", 2);
+            int shrinkMode = Edits.GetInt("영상줄이기", 0);   // 0 = 안 줄임, 1 = 물어보기, 2 = 늘 줄이기
+            bool askLink = link == null && howMode == 2;
+            bool askShrink = videos > 0 && shrinkMode == 1 && link != true && !(link == null && howMode == 1);
+            bool doLink = link ?? howMode == 1;
+            bool doShrink = shrinkMode == 2;
+            if (askLink || askShrink)
+            {
+                using (var d = new AddChoiceDialog(files.Length, askLink, askShrink ? videos : 0, false))
+                {
+                    if (d.ShowDialog(form) != DialogResult.OK) return;
+                    if (askLink) doLink = d.Link;
+                    if (askShrink) doShrink = d.Shrink;
+                    if (d.Remember)
+                    {
+                        if (askLink) Edits.Set("넣는방법", d.Link ? "1" : "0");
+                        if (askShrink && !d.Link) Edits.Set("영상줄이기", d.Shrink ? "2" : "0");
+                    }
+                }
+            }
+            if (doLink) doShrink = false;
+            if (doShrink && videos > 0 && !Ff.EnsureInstalled(form)) doShrink = false;
+            foreach (var f in files)
+            {
+                var k = Media.KindOf(f);
+                if (k == Kind.None || Links.IsLink(f) || WebLink.Is(f) || Media.IsYouTube(f)) { bad.Add(Path.GetFileName(f)); continue; }
+                if (k == Kind.Music)
+                {
+                    if (files.Length == 1) SetMusic(f); else notes.Add("음악은 하나씩 넣어 주세요: " + Path.GetFileName(f));
+                    continue;
+                }
+                if (k == Kind.Image || k == Kind.Gif)
+                {
+                    try { Pics.ReadSize(f); }
+                    catch { bad.Add(Path.GetFileName(f)); continue; }
+                }
+                string src = f, tmpDir = null;
+                try
+                {
+                    if (doLink) src = Links.MakeTemp(f);
+                    else if (k == Kind.Video && doShrink)
+                    {
+                        Ff.Result res = null;
+                        string name = Path.GetFileName(f);
+                        if (WorkForm.Run(form, "영상 줄이기 — " + name, delegate(Action<string, string> rep) { res = Ff.Shrink(f, Edits.GetInt("영상줄이기방식", 0) == 0, rep); }, Ff.Cancel, "줄이기를 그만둘까요? (원래 영상을 그대로 넣어요)") && res != null)
+                        {
+                            if (res.File != null) { src = res.File; tmpDir = Path.GetDirectoryName(res.File); notes.Add(name + ": " + res.Note); }
+                            else notes.Add(name + ": " + res.Note.Replace("\n", " "));
+                        }
+                    }
+                    Store.AddItem(comic, ep, src);
+                    added++;
+                }
+                catch (Exception ex) { bad.Add(Path.GetFileName(f) + " (" + ex.Message + ")"); }
+                finally
+                {
+                    if (doLink && src != f) { try { File.Delete(src); } catch { } }   // 연결 쪽지 임시 파일
+                    if (tmpDir != null) { try { Directory.Delete(tmpDir, true); } catch { } }   // 줄인 영상 임시 폴더
+                }
+            }
+            if (added > 0)
+            {
+                view.SetItems(Store.EpisodeItems(comic, ep));
+                view.ScrollToLast();
+            }
+            var msg = new StringBuilder();
+            if (notes.Count > 0) msg.AppendLine(string.Join("\n", notes));
+            if (bad.Count > 0) msg.AppendLine((msg.Length > 0 ? "\n" : "") + "넣지 못한 파일:\n" + string.Join("\n", bad.Take(15)) + (bad.Count > 15 ? "\n…" : "") +
+                "\n\n(넣을 수 있는 것: 그림 jpg·png·bmp, 움직이는 그림 gif, 영상 mp4·mkv·avi·wmv·mov, 음악 mp3·wav·m4a·wma·flac)");
+            if (msg.Length > 0) MessageBox.Show(form, msg.ToString().Trim(), "넣기");
+            view.Focus();
+        }
+
+        // ── 링크 넣기 (유튜브·구글 드라이브·비메오·드롭박스·사진/영상 주소·아무 사이트) ──
+        void AddWebLinks()
+        {
+            List<string> urls;
+            using (var d = new LinkAddDialog())
+            {
+                if (d.ShowDialog(FindForm()) != DialogResult.OK) return;
+                urls = d.Urls;
+            }
+            AddWebLinks(urls);
+        }
+
+        public void AddWebLinks(List<string> urls)
+        {
+            var form = FindForm();
+            var bad = new List<string>();
+            var login = new List<string>();
+            int added = 0;
+            var links = new List<object>();
+            WorkForm.Run(form, "링크 살펴보기", delegate(Action<string, string> rep)
+            {
+                int i = 0;
+                foreach (var u in urls)
+                {
+                    rep("링크 살펴보는 중 (" + (++i) + " / " + urls.Count + ")", u);
+                    try
+                    {
+                        int st;
+                        if (YtLink.ParseId(u, out st) != null) links.Add(YtLink.Fetch(u));
+                        else links.Add(WebLink.Detect(u));
+                    }
+                    catch (Exception ex) { lock (bad) bad.Add(u + "\n  → " + ex.Message); }
+                }
+            }, null, "");
+            foreach (var o in links)
+            {
+                bool yt = o is YtLink;
+                string tmp = Path.Combine(Path.GetTempPath(), "만화보관함_" + Guid.NewGuid().ToString("N") + (yt ? YtLink.Ext : WebLink.Ext));
+                try
+                {
+                    if (yt) ((YtLink)o).Save(tmp);
+                    else
+                    {
+                        var w = (WebLink)o;
+                        w.Save(tmp);
+                        if (w.NeedLogin) login.Add(w.Title);
+                    }
+                    Store.AddItem(comic, ep, tmp);
+                    added++;
+                }
+                catch (Exception ex) { bad.Add(ex.Message); }
+                finally { try { File.Delete(tmp); } catch { } }
+            }
+            if (added > 0)
+            {
+                view.SetItems(Store.EpisodeItems(comic, ep));
+                view.ScrollToLast();
+            }
+            var msg = new StringBuilder();
+            if (login.Count > 0)
+                msg.AppendLine("이 링크는 공개 공유가 아니라서, 볼 때 로그인이 필요할 수 있어요:\n" + string.Join("\n", login) +
+                    "\n→ 장면을 오른쪽 클릭 → '이 사이트에 로그인하기'로 한 번 로그인하면 볼 수 있어요.");
+            if (bad.Count > 0) msg.AppendLine((msg.Length > 0 ? "\n" : "") + "넣지 못한 링크:\n" + string.Join("\n", bad));
+            if (msg.Length > 0) MessageBox.Show(form, msg.ToString().Trim(), "링크 넣기");
+            view.Focus();
+        }
+
+        // ── 오른쪽 클릭: 다운로드 · 보관함으로 가져오기 · 영상 줄이기 · 열기 · 로그인 ──
+        void OnItemAction(string what, int index, string path)
+        {
+            try
+            {
+                if (what == "openfolder")
+                {
+                    var fs = FolderScene.Load(path);
+                    if (fs.Missing) MessageBox.Show(FindForm(), "폴더를 찾을 수 없어요.\n" + fs.Dir + "\n\n외장 하드라면 꽂혀 있는지 확인해 주세요.", "폴더 열기");
+                    else System.Diagnostics.Process.Start("explorer.exe", "\"" + fs.Dir + "\"");
+                }
+                else if (what == "folderimg" || what == "folderdefault")
+                {
+                    var fs = FolderScene.Load(path);
+                    if (what == "folderimg")
+                    {
+                        using (var ofd = new OpenFileDialog())
+                        {
+                            ofd.Title = "'" + fs.Name + "' 폴더 장면에 쓸 그림 고르기";
+                            ofd.Filter = "그림 파일|*.png;*.jpg;*.jpeg;*.bmp;*.gif|모든 파일|*.*";
+                            if (Directory.Exists(fs.Dir)) ofd.InitialDirectory = fs.Dir;
+                            if (ofd.ShowDialog(FindForm()) != DialogResult.OK) return;
+                            fs.SetImage(ofd.FileName);
+                        }
+                    }
+                    else fs.Image = null;
+                    view.ReleaseAll();
+                    fs.Save(path);
+                    view.SetItems(Store.EpisodeItems(comic, ep));
+                    view.Focus();
+                }
+                else if (what == "save") SaveItem(index, path);
+                else if (what == "import") ImportItem(path);
+                else if (what == "shrink") ShrinkItem(path);
+                else if (what == "open")
+                {
+                    if (WebLink.Is(path)) System.Diagnostics.Process.Start(WebLink.Load(path).Url);
+                    else if (Links.IsLink(path))
+                    {
+                        string t = Links.Target(path);
+                        if (File.Exists(t)) System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + t + "\"");
+                        else if (t != null && Directory.Exists(Path.GetDirectoryName(t))) System.Diagnostics.Process.Start(Path.GetDirectoryName(t));
+                        else MessageBox.Show(FindForm(), Links.MissingText(path), "원래 파일 열기");
+                    }
+                }
+                else if (what == "login")
+                {
+                    var w = WebLink.Load(path);
+                    new WebWindow(w.LoginUrl, w.Label + " 로그인").Show(FindForm());
+                    MessageBox.Show(FindForm(), "열린 창에서 로그인해 주세요. 비밀번호는 그 사이트에 바로 들어가고, 이 프로그램은 보지 않아요.\n\n로그인한 뒤 창을 닫고, 장면을 다시 눌러 보세요. (한 번 로그인하면 기억해요)",
+                        "로그인", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex) { MessageBox.Show(FindForm(), ex.Message, "만화 보관함"); }
+        }
+
+        static string Downloads { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"); } }
+
+        string AskSavePath(string name, string ext)
+        {
+            using (var sfd = new SaveFileDialog())
+            {
+                sfd.Title = "어디에 저장할까요?";
+                if (Directory.Exists(Downloads)) sfd.InitialDirectory = Downloads;
+                var bad = Path.GetInvalidFileNameChars();
+                sfd.FileName = new string(name.Select(ch => bad.Contains(ch) ? '_' : ch).ToArray());
+                sfd.Filter = (ext.Length > 0 ? ext.TrimStart('.') + " 파일|*" + ext + "|" : "") + "모든 파일|*.*";
+                sfd.OverwritePrompt = true;
+                return sfd.ShowDialog(FindForm()) == DialogResult.OK ? sfd.FileName : null;
+            }
+        }
+
+        void SaveItem(int index, string path)
+        {
+            var form = FindForm();
+            string baseName = comic.Title + " " + ep + "화 " + (index + 1) + "번째";
+            if (Media.IsYouTube(path))
+            {
+                MessageBox.Show(form, "유튜브 영상은 다운로드할 수 없어요. (유튜브 규칙)", "다운로드");
+                return;
+            }
+            if (WebLink.Is(path))
+            {
+                var w = WebLink.Load(path);
+                if (w.DownloadUrl == null)
+                {
+                    MessageBox.Show(form, "이 링크는 바로 받을 수 없어요.\n장면 안 사이트의 다운로드 단추를 누르면 '다운로드' 폴더에 저장돼요.", "다운로드");
+                    return;
+                }
+                string name = w.GuessFileName();
+                string dest = AskSavePath(name, Path.GetExtension(name));
+                if (dest == null) return;
+                string part = dest + ".받는중";
+                if (WorkForm.Run(form, "다운로드", delegate(Action<string, string> rep) { Net.Download(w.DownloadUrl, part, "받는 중 — " + name, rep); }, Net.Cancel, "받기를 그만둘까요?"))
+                {
+                    if (File.Exists(dest)) Store.Recycle(dest);   // 덮어쓰기는 저장 창에서 이미 물어봄 (예전 것은 휴지통으로)
+                    File.Move(part, dest);
+                    Saved(dest);
+                }
+                else { try { File.Delete(part); } catch { } }   // 받다 만 파일
+                return;
+            }
+            if (Links.Missing(path)) { MessageBox.Show(form, Links.MissingText(path), "다운로드"); return; }
+            string real = Links.Real(path);
+            var kind = Media.KindOf(path);
+            if (kind == Kind.Image && Edits.HasAny(path))
+            {
+                var r = MessageBox.Show(form, "고친 그림(자막·브러시 포함)으로 저장할까요?\n\n'예' = 지금 보이는 그대로 (png)\n'아니요' = 처음 원본 그림", "다운로드", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (r == DialogResult.Cancel) return;
+                if (r == DialogResult.Yes)
+                {
+                    string d2 = AskSavePath(baseName + ".png", ".png");
+                    if (d2 == null) return;
+                    using (var b = Edits.Compose(path))
+                    {
+                        string t2 = d2 + ".만드는중";
+                        b.Save(t2, System.Drawing.Imaging.ImageFormat.Png);
+                        if (File.Exists(d2)) Store.Recycle(d2);
+                        File.Move(t2, d2);
+                    }
+                    Saved(d2);
+                    return;
+                }
+            }
+            string ext = Path.GetExtension(real);
+            string dst = AskSavePath(baseName + ext, ext);
+            if (dst == null) return;
+            if (string.Equals(Path.GetFullPath(dst), Path.GetFullPath(real), StringComparison.OrdinalIgnoreCase)) { MessageBox.Show(form, "원래 파일과 같은 자리예요. 다른 곳을 골라 주세요.", "다운로드"); return; }
+            string tmp = dst + ".복사중";
+            if (WorkForm.Run(form, "다운로드", delegate(Action<string, string> rep) { rep("복사하는 중", Path.GetFileName(dst)); File.Copy(real, tmp, true); }, null, ""))
+            {
+                if (File.Exists(dst)) Store.Recycle(dst);
+                File.Move(tmp, dst);
+                Saved(dst);
+            }
+            else { try { File.Delete(tmp); } catch { } }
+        }
+
+        void Saved(string file)
+        {
+            var r = MessageBox.Show(FindForm(), "저장했어요.\n" + file + "\n\n저장한 폴더를 열까요?", "다운로드", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (r == DialogResult.Yes) { try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + file + "\""); } catch { } }
+        }
+
+        void ReloadAfterReplace()
+        {
+            lay = EpLayout.Load(Store.EpisodeDir(comic, ep));
+            view.EpisodeLayout = lay;
+            view.SetItems(Store.EpisodeItems(comic, ep));
+            view.Focus();
+        }
+
+        // 연결·링크 장면을 보관함 안의 진짜 파일로 (같은 자리에)
+        void ImportItem(string path)
+        {
+            var form = FindForm();
+            if (Media.IsYouTube(path))
+            {
+                MessageBox.Show(form, "유튜브 영상은 받을 수 없어요. (유튜브 규칙)", "보관함으로 가져오기");
+                return;
+            }
+            if (Links.IsLink(path))
+            {
+                if (Links.Missing(path)) { MessageBox.Show(form, Links.MissingText(path), "보관함으로 가져오기"); return; }
+                string t = Links.Target(path);
+                long size = new FileInfo(t).Length;
+                if (MessageBox.Show(form, "연결한 파일(" + Net.Size(size) + ")을 보관함 안으로 복사할까요?\n\n" + t + "\n\n복사하면 외장 하드가 없어도 볼 수 있어요. 원래 파일은 그대로 있어요.",
+                    "보관함으로 가져오기", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                string tmpDir = Path.Combine(Path.GetTempPath(), "만화보관함_가져오기_" + Guid.NewGuid().ToString("N"));
+                string tmp = Path.Combine(tmpDir, Path.GetFileName(t));
+                try
+                {
+                    Directory.CreateDirectory(tmpDir);
+                    if (!WorkForm.Run(form, "보관함으로 가져오기", delegate(Action<string, string> rep) { rep("복사하는 중", Path.GetFileName(t)); File.Copy(t, tmp, true); }, null, "")) return;
+                    view.ReleaseAll();
+                    Store.ReplaceItemFile(path, tmp);
+                }
+                finally { try { Directory.Delete(tmpDir, true); } catch { } }   // 임시 복사본
+                ReloadAfterReplace();
+                return;
+            }
+            if (WebLink.Is(path))
+            {
+                var w = WebLink.Load(path);
+                if (w.DownloadUrl == null) { MessageBox.Show(form, "이 링크는 바로 받을 수 없어요.\n장면 안 사이트의 다운로드 단추로 받은 뒤 '파일 넣기'로 넣어 주세요.", "보관함으로 가져오기"); return; }
+                if (MessageBox.Show(form, "'" + w.Title + "' 을(를) 받아서 보관함 안에 넣을까요?\n받은 뒤에는 인터넷 없이 볼 수 있어요. 링크 장면은 휴지통으로 가요.",
+                    "보관함으로 가져오기", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                string tmpDir = Path.Combine(Path.GetTempPath(), "만화보관함_가져오기_" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    Directory.CreateDirectory(tmpDir);
+                    string part = Path.Combine(tmpDir, "받는중");
+                    string got = null;
+                    if (!WorkForm.Run(form, "보관함으로 가져오기", delegate(Action<string, string> rep) { got = Net.Download(w.DownloadUrl, part, "받는 중 — " + w.Title, rep); }, Net.Cancel, "받기를 그만둘까요?")) return;
+                    string name = got ?? w.GuessFileName();
+                    string ext = Path.GetExtension(name).ToLowerInvariant();
+                    var k = Media.KindOf("x" + ext);
+                    if (k != Kind.Image && k != Kind.Gif && k != Kind.Video)
+                    {
+                        MessageBox.Show(form, "받은 파일(" + name + ")이 보관함에 넣을 수 있는 그림·영상이 아니에요.\n(넣을 수 있는 것: jpg·png·bmp·gif·mp4·mkv·avi·wmv·mov)", "보관함으로 가져오기");
+                        return;
+                    }
+                    string file = Path.Combine(tmpDir, "받은것" + ext);
+                    File.Move(part, file);
+                    view.ReleaseAll();
+                    Store.ReplaceItemFile(path, file);
+                }
+                finally { try { Directory.Delete(tmpDir, true); } catch { } }
+                ReloadAfterReplace();
+            }
+        }
+
+        // 넣어 둔 영상 줄이기 (같은 자리에, 원래 영상은 휴지통으로)
+        void ShrinkItem(string path)
+        {
+            var form = FindForm();
+            if (Links.IsLink(path)) return;
+            if (!Ff.EnsureInstalled(form)) return;
+            long before = new FileInfo(path).Length;
+            if (MessageBox.Show(form, "이 영상(" + Net.Size(before) + ")을 줄일까요?\n\n화질은 거의 그대로, 길이·소리·자막도 그대로 두고 크기만 작게 다시 저장해요.\n" +
+                "줄인 영상이 원래와 길이가 다르면 쓰지 않아요. 바꾼 뒤 원래 영상은 휴지통으로 가요. (되살릴 수 있어요)",
+                "영상 줄이기", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Ff.Result res = null;
+            if (!WorkForm.Run(form, "영상 줄이기", delegate(Action<string, string> rep) { res = Ff.Shrink(path, Edits.GetInt("영상줄이기방식", 0) == 0, rep); }, Ff.Cancel, "줄이기를 그만둘까요? (원래 영상은 그대로예요)") || res == null) return;
+            if (res.File == null) { MessageBox.Show(form, res.Note, "영상 줄이기"); return; }
+            bool ok = false;
+            try
+            {
+                view.ReleaseAll();
+                Store.ReplaceItemFile(path, res.File);
+                ok = true;
+            }
+            catch (Exception ex) { MessageBox.Show(form, "바꾸지 못했어요. 원래 영상은 그대로예요.\n" + ex.Message, "영상 줄이기"); }
+            finally { try { Directory.Delete(Path.GetDirectoryName(res.File), true); } catch { } }
+            ReloadAfterReplace();
+            if (ok) MessageBox.Show(form, "줄였어요. " + res.Note + "\n원래 영상은 휴지통에 있어요. (되살릴 수 있어요)", "영상 줄이기", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
 
@@ -515,9 +886,9 @@ namespace ComicShelf
 
         void DeleteItem(int index, string path)
         {
-            string what = Media.IsYouTube(path) ? "유튜브 장면" : Media.KindOf(path) == Kind.Video ? "영상" : "그림";
+            string what = Media.IsYouTube(path) ? "유튜브 장면" : WebLink.Is(path) ? "링크 장면" : FolderScene.Is(path) ? "폴더 장면" : Links.IsLink(path) ? "연결" : Media.KindOf(path) == Kind.Video ? "영상" : "그림";
             var r = MessageBox.Show(FindForm(),
-                (index + 1) + "번째 " + what + "을 지울까요?\n\n파일이 휴지통으로 가요. (휴지통에서 되살릴 수 있어요.)",
+                (index + 1) + "번째 " + what + "을 지울까요?\n\n" + (FolderScene.Is(path) ? "장면만 지워요. 진짜 폴더(" + FolderScene.Load(path).Dir + ")와 안의 파일은 그대로 있어요." : Links.IsLink(path) ? "연결만 지워요. 원래 파일(" + Links.Target(path) + ")은 그대로 있어요." : "파일이 휴지통으로 가요. (휴지통에서 되살릴 수 있어요.)"),
                 what + " 지우기", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
             if (r != DialogResult.Yes) return;
             view.ReleaseAll();
@@ -848,6 +1219,7 @@ namespace ComicShelf
 
         readonly string path;
         readonly YtLink yt;        // 유튜브 링크 장면이면 (아니면 null)
+        readonly WebLink wl;       // 다른 사이트 링크 장면이면 (아니면 null)
         YtPlayer ytPlayer;
         string failText = "이 영상은 틀 수 없어요\n(윈도우 미디어 플레이어가 필요해요)";
         Bitmap poster;
@@ -879,7 +1251,14 @@ namespace ComicShelf
                 AccessibleName = "유튜브 영상: " + yt.Title;
                 poster = yt.ThumbImage();
             }
-            else poster = ShellThumb.Get(path, 720);
+            else if (WebLink.Is(path))
+            {
+                wl = WebLink.Load(path);
+                Text = wl.Label;
+                AccessibleName = wl.Label + ": " + wl.Title;
+                poster = wl.ThumbImage();
+            }
+            else if (!Links.Missing(path)) poster = ShellThumb.Get(Links.Real(path), 720);
 
             bar = new Panel();
             bar.BackColor = Color.FromArgb(22, 22, 26);
@@ -1015,14 +1394,19 @@ namespace ComicShelf
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
                 return;
             }
-            if (yt != null)
+            if (yt != null || wl != null)
             {
-                // 위쪽에 유튜브 표시 + 제목
-                var tag = new Rectangle(12, 12, 74, 26);
-                using (var br = new SolidBrush(Color.FromArgb(230, 220, 30, 30))) using (var gp = Theme.Round(tag, 6)) g.FillPath(br, gp);
-                TextRenderer.DrawText(g, "▶ 유튜브", Theme.F(9.5f, FontStyle.Bold), tag, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                TextRenderer.DrawText(g, yt.Title, Theme.F(11f, FontStyle.Bold), new Rectangle(96, 12, Math.Max(10, Width - 108), 26), Color.White,
+                // 위쪽에 유튜브(빨강)·사이트(파랑) 표시 + 제목
+                string label = yt != null ? "▶ 유튜브" : "▶ " + wl.Label;
+                int tw = TextRenderer.MeasureText(label, Theme.F(9.5f, FontStyle.Bold)).Width + 16;
+                var tag = new Rectangle(12, 12, tw, 26);
+                using (var br = new SolidBrush(yt != null ? Color.FromArgb(230, 220, 30, 30) : Color.FromArgb(230, 40, 110, 210))) using (var gp = Theme.Round(tag, 6)) g.FillPath(br, gp);
+                TextRenderer.DrawText(g, label, Theme.F(9.5f, FontStyle.Bold), tag, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(g, yt != null ? yt.Title : wl.Title, Theme.F(11f, FontStyle.Bold), new Rectangle(tag.Right + 10, 12, Math.Max(10, Width - tag.Right - 22), 26), Color.White,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                if (wl != null && wl.NeedLogin)
+                    TextRenderer.DrawText(g, "나만 보기 파일이면 오른쪽 클릭 → '이 사이트에 로그인'을 먼저 해 주세요", Theme.F(9.5f), new Rectangle(12, Height - 40, Math.Max(10, Width - 24), 26), Color.FromArgb(230, 230, 230),
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             }
             // 큰 재생 단추
             float cx = Width / 2f, cy = Height / 2f, rad = Math.Max(26, Math.Min(46, Math.Min(Width, Height) / 7f));
@@ -1041,7 +1425,9 @@ namespace ComicShelf
         void Start()
         {
             if (started) return;
-            if (yt != null) { StartYt(); return; }
+            if (yt != null || wl != null) { StartYt(); return; }
+            if (Links.Missing(path)) { failText = Links.MissingText(path); failed = true; Invalidate(); return; }
+            failed = false;
             try
             {
                 var p = new WmpHost();
@@ -1055,7 +1441,7 @@ namespace ComicShelf
                 o.enableContextMenu = false;
                 o.settings.autoStart = true;
                 o.settings.volume = volume;
-                o.URL = path;
+                o.URL = Links.Real(path);   // 연결한 영상이면 원래 파일
                 player = p;
                 started = true;
                 bar.Visible = true;
@@ -1072,7 +1458,7 @@ namespace ComicShelf
         {
             try
             {
-                var p = new YtPlayer(yt);
+                var p = yt != null ? new YtPlayer(yt) : new YtPlayer(wl);
                 p.Bounds = ClientRectangle;
                 p.FullChanged += delegate(bool on) { if (on != IsFull && FullToggle != null) FullToggle(this); };
                 p.Failed += delegate(string msg)
@@ -1092,11 +1478,13 @@ namespace ComicShelf
         }
 
         public bool IsYouTube { get { return yt != null; } }
+        public bool IsWeb { get { return wl != null; } }
+        public WebLink Web { get { return wl; } }
 
         public void TogglePlay()
         {
             if (!started) { Start(); return; }
-            if (yt != null) return;   // 유튜브는 재생기 안에서 (스페이스·클릭)
+            if (yt != null || wl != null) return;   // 유튜브·링크는 재생기 안에서 (스페이스·클릭)
             try
             {
                 if (State == 3) O.controls.pause();
@@ -1121,7 +1509,7 @@ namespace ComicShelf
 
         public void SeekBy(double sec)
         {
-            if (!started || yt != null) return;
+            if (!started || yt != null || wl != null) return;
             try
             {
                 double d = Duration;
@@ -1255,6 +1643,7 @@ namespace ComicShelf
         public event Action<int, string> GoogleImageRequested;
         public event Action<int, string> ReplaceRequested;
         public event Action<int, string> YtSaveRequested;   // 유튜브 링크 장면을 받은 영상으로 바꾸기
+        public event Action<string, int, string> ItemAction;   // "save"(다운로드) · "import"(보관함으로 가져오기) · "shrink"(영상 줄이기) · "open" · "login"
         public event Action ZoomChanged;
         public event Action<bool> VideoFullChanged;
         VideoBox fullBox;
@@ -1648,6 +2037,16 @@ namespace ComicShelf
             var it = items[idx];
             string path = it.Path;
             menu.Items.Clear();
+            if (FolderScene.Is(path))
+            {
+                menu.Items.Add("폴더 열기", null, delegate { Act("openfolder", idx, path); });
+                menu.Items.Add("폴더 그림 바꾸기… (다른 그림 고르기)", null, delegate { Act("folderimg", idx, path); });
+                if (FolderScene.Load(path).Image != null) menu.Items.Add("기본 폴더 그림으로 되돌리기", null, delegate { Act("folderdefault", idx, path); });
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add("이 폴더 장면 지우기 (진짜 폴더는 그대로)", null, delegate { if (DeleteRequested != null) DeleteRequested(idx, path); });
+                menu.Show(this, e.Location);
+                return;
+            }
             if (it.Kind == Kind.Image)
             {
                 menu.Items.Add("그림 고치기 (브러시·자막·도형)", null, delegate { if (EditRequested != null) EditRequested(idx, path); });
@@ -1660,7 +2059,16 @@ namespace ComicShelf
                 mi.Enabled = false;
                 menu.Items.Add(mi);
             }
-            menu.Items.Add("이 그림 지우기 (휴지통으로)", null, delegate { if (DeleteRequested != null) DeleteRequested(idx, path); });
+            if (Links.IsLink(path))
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                if (Links.Missing(path)) { var miss = new ToolStripMenuItem("연결한 파일을 찾을 수 없어요 (외장 하드가 꽂혀 있나요?)"); miss.Enabled = false; menu.Items.Add(miss); }
+                else menu.Items.Add("보관함으로 가져오기 (복사해서 넣기)", null, delegate { Act("import", idx, path); });
+                menu.Items.Add("원래 파일이 있는 폴더 열기", null, delegate { Act("open", idx, path); });
+            }
+            else menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("다운로드 (내 컴퓨터에 저장)…", null, delegate { Act("save", idx, path); });
+            menu.Items.Add(Links.IsLink(path) ? "이 연결 지우기 (원래 파일은 그대로)" : "이 그림 지우기 (휴지통으로)", null, delegate { if (DeleteRequested != null) DeleteRequested(idx, path); });
             if (mode != EditMode.None)
             {
                 menu.Items.Add(new ToolStripSeparator());
@@ -1701,7 +2109,7 @@ namespace ComicShelf
                 }
                 return;
             }
-            if (!panning) return;
+            if (!panning) { UpdateHoverCursor(e.Location); return; }
             SetScrollX(panSx - (e.X - panStart.X));
             SetScrollY(panSy - (e.Y - panStart.Y));
         }
@@ -1739,6 +2147,21 @@ namespace ComicShelf
             panning = false;
             Capture = false;
             Cursor = Cursors.Default;
+            if (e.Button == MouseButtons.Left && Math.Abs(e.X - panStart.X) < 5 && Math.Abs(e.Y - panStart.Y) < 5)
+            {
+                int hi = HitTest(e.Location);
+                if (hi >= 0 && FolderScene.Is(items[hi].Path)) { Act("openfolder", hi, items[hi].Path); return; }
+            }
+            UpdateHoverCursor(e.Location);
+        }
+
+        // 폴더 장면 위에서는 손 모양
+        void UpdateHoverCursor(Point p)
+        {
+            if (mode != EditMode.None || panning) return;
+            int hi = HitTest(p);
+            var want = hi >= 0 && FolderScene.Is(items[hi].Path) ? Cursors.Hand : Cursors.Default;
+            if (Cursor != want) Cursor = want;
         }
 
         // 끌고 있는 그림을 어디에 놓을지: 그 사이 번호 (0 = 맨 앞, Count = 맨 뒤)
@@ -1904,21 +2327,59 @@ namespace ComicShelf
             var m = new ContextMenuStrip();
             m.Font = Theme.F(10.5f);
             string path = it.Path;
+            string del;
             if (b.IsYouTube)
             {
                 m.Items.Add("유튜브에서 열기 (인터넷 창)", null, delegate
                 {
                     try { System.Diagnostics.Process.Start(YtLink.Load(path).WatchUrl); } catch { }
                 });
-                m.Items.Add(new ToolStripSeparator());
+                del = "이 유튜브 장면 지우기 (휴지통으로)";
             }
-            m.Items.Add(b.IsYouTube ? "이 유튜브 장면 지우기 (휴지통으로)" : "이 영상 지우기 (휴지통으로)", null, delegate { if (DeleteRequested != null) DeleteRequested(index, path); });
+            else if (b.IsWeb)
+            {
+                var w = b.Web;
+                m.Items.Add("인터넷 창에서 열기", null, delegate { Act("open", index, path); });
+                m.Items.Add("이 사이트에 로그인하기 (나만 보기 파일을 볼 때)…", null, delegate { Act("login", index, path); });
+                if (w.DownloadUrl != null)
+                {
+                    m.Items.Add("다운로드 (내 컴퓨터에 저장)…", null, delegate { Act("save", index, path); });
+                    m.Items.Add("보관함으로 가져오기 (받아서 넣기)", null, delegate { Act("import", index, path); });
+                }
+                else
+                {
+                    var hint = new ToolStripMenuItem("받기는 장면 안 사이트의 다운로드 단추로 ('다운로드' 폴더에 저장돼요)");
+                    hint.Enabled = false;
+                    m.Items.Add(hint);
+                }
+                del = "이 링크 장면 지우기 (휴지통으로)";
+            }
+            else
+            {
+                if (Links.IsLink(path))
+                {
+                    if (Links.Missing(path)) { var miss = new ToolStripMenuItem("연결한 파일을 찾을 수 없어요 (외장 하드가 꽂혀 있나요?)"); miss.Enabled = false; m.Items.Add(miss); }
+                    else m.Items.Add("보관함으로 가져오기 (복사해서 넣기)", null, delegate { Act("import", index, path); });
+                    m.Items.Add("원래 파일이 있는 폴더 열기", null, delegate { Act("open", index, path); });
+                    del = "이 연결 지우기 (원래 파일은 그대로)";
+                }
+                else
+                {
+                    m.Items.Add("영상 줄이기 (화질은 거의 그대로, 크기만 작게)…", null, delegate { Act("shrink", index, path); });
+                    del = "이 영상 지우기 (휴지통으로)";
+                }
+                m.Items.Add("다운로드 (내 컴퓨터에 저장)…", null, delegate { Act("save", index, path); });
+            }
+            m.Items.Add(new ToolStripSeparator());
+            m.Items.Add(del, null, delegate { if (DeleteRequested != null) DeleteRequested(index, path); });
             b.ContextMenuStrip = m;
             foreach (Control c in b.Controls) c.ContextMenuStrip = m;
             b.Disposed += delegate { m.Dispose(); };
             Controls.Add(b);
             it.Box = b;
         }
+
+        void Act(string what, int index, string path) { if (ItemAction != null) ItemAction(what, index, path); }
 
         // 영상 하나를 이 화면 전체로 키우기 / 되돌리기
         public void ToggleVideoFull(VideoBox box)
@@ -1974,7 +2435,7 @@ namespace ComicShelf
                 {
                     g.FillRectangle(Brushes.Black, r);
                     if (mode != EditMode.None)
-                        TextRenderer.DrawText(g, Media.IsYouTube(it.Path) ? "▶ 유튜브" : "▶ 영상", Theme.F(14f, FontStyle.Bold), r, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                        TextRenderer.DrawText(g, Media.IsYouTube(it.Path) ? "▶ 유튜브" : WebLink.Is(it.Path) ? "▶ 링크" : "▶ 영상", Theme.F(14f, FontStyle.Bold), r, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
                 if (bw > 0 && layout.HasBorder(it.Path))
                     using (var pen = new Pen(layout.BorderColor, bw))
@@ -2008,7 +2469,7 @@ namespace ComicShelf
             {
                 try { it.Source = it.Edited ? Edits.Compose(it.Path) : Pics.Load(it.Path); } catch { it.Source = null; }
             }
-            if (it.Source == null) { DrawBroken(g, r, "그림을 열 수 없어요"); return; }
+            if (it.Source == null) { DrawBroken(g, r, Links.Missing(it.Path) ? Links.MissingText(it.Path) : "그림을 열 수 없어요"); return; }
             if (fast)
             {
                 // 확대·축소 중에는 빠르게, 멈추면 곱게 다시 그림
@@ -2029,10 +2490,10 @@ namespace ComicShelf
             {
                 try
                 {
-                    it.AnimStream = new MemoryStream(File.ReadAllBytes(it.Path));
+                    it.AnimStream = new MemoryStream(File.ReadAllBytes(Links.Real(it.Path)));
                     it.Anim = Image.FromStream(it.AnimStream);
                 }
-                catch { DrawBroken(g, r, "그림을 열 수 없어요"); return; }
+                catch { DrawBroken(g, r, Links.Missing(it.Path) ? Links.MissingText(it.Path) : "그림을 열 수 없어요"); return; }
             }
             if (!it.Animating && ImageAnimator.CanAnimate(it.Anim))
             {

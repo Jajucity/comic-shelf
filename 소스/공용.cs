@@ -466,7 +466,7 @@ namespace ComicShelf
         {
             if (Media.KindOf(path) == Kind.Gif)
             {
-                var img = Image.FromStream(new MemoryStream(File.ReadAllBytes(path)));
+                var img = Image.FromStream(new MemoryStream(File.ReadAllBytes(Links.Real(path))));
                 if (ImageAnimator.CanAnimate(img)) return img;
                 var b = new Bitmap(img); img.Dispose(); return b;
             }

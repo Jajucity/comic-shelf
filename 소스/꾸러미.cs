@@ -40,14 +40,45 @@ namespace ComicShelf
                 {
                     var m = zip.CreateEntry(Marker);
                     using (var w = new StreamWriter(m.Open(), new UTF8Encoding(false))) w.Write("만화 보관함 꾸러미 1\n" + c.Title);
+                    // 연결한 파일(외장 하드 등)은 원래 파일을 담음: 0003.link → 0003.mp4 (배치.txt 의 이름도 같이 바꿈)
+                    var renames = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var f in files.Where(Links.IsLink))
+                    {
+                        if (Links.Missing(f)) continue;
+                        string d = Path.GetDirectoryName(f);
+                        if (!renames.ContainsKey(d)) renames[d] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        renames[d][Path.GetFileName(f)] = Path.GetFileNameWithoutExtension(f) + Path.GetExtension(Links.Target(f)).ToLowerInvariant();
+                    }
                     int i = 0;
                     foreach (var f in files)
                     {
                         string rel = f.Substring(c.Dir.Length).TrimStart('\\', '/').Replace('\\', '/');
-                        // 그림·영상·음악은 이미 눌러 담겨 있어서 그대로 (빠름)
-                        var k = Media.KindOf(f);
-                        var level = (k == Kind.None) ? CompressionLevel.Optimal : CompressionLevel.NoCompression;
-                        zip.CreateEntryFromFile(f, rel, level);
+                        Dictionary<string, string> rn;
+                        renames.TryGetValue(Path.GetDirectoryName(f), out rn);
+                        string nm = Path.GetFileName(f);
+                        if (rn != null && rn.ContainsKey(nm))
+                        {
+                            string relNew = rel.Substring(0, rel.Length - nm.Length) + rn[nm];
+                            zip.CreateEntryFromFile(Links.Target(f), relNew, CompressionLevel.NoCompression);
+                        }
+                        else if (rn != null && nm == EpLayout.FileName)
+                        {
+                            var lines = File.ReadAllLines(f, Encoding.UTF8).Select(line =>
+                            {
+                                var p = line.Split('\t');
+                                if (p.Length > 1 && p[0] == "그림" && rn.ContainsKey(p[1])) { p[1] = rn[p[1]]; return string.Join("\t", p); }
+                                return line;
+                            });
+                            var e2 = zip.CreateEntry(rel, CompressionLevel.Optimal);
+                            using (var w2 = new StreamWriter(e2.Open(), new UTF8Encoding(false))) w2.Write(string.Join("\n", lines) + "\n");
+                        }
+                        else
+                        {
+                            // 그림·영상·음악은 이미 눌러 담겨 있어서 그대로 (빠름)
+                            var k = Media.KindOf(f);
+                            var level = (k == Kind.None) ? CompressionLevel.Optimal : CompressionLevel.NoCompression;
+                            zip.CreateEntryFromFile(f, rel, level);
+                        }
                         progress(++i, files.Count);
                     }
                 }
